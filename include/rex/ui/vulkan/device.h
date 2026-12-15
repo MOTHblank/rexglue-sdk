@@ -107,6 +107,7 @@ class VulkanDevice {
     bool vertexPipelineStoresAndAtomics = false;
     bool fragmentStoresAndAtomics = false;
     bool shaderClipDistance = false;
+    bool shaderStorageImageExtendedFormats = false;
     bool shaderCullDistance = false;
     bool sparseBinding = false;
     bool sparseResidencyBuffer = false;

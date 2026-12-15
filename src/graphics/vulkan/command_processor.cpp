@@ -45,6 +45,8 @@
 #include <rex/types.h>
 #include <rex/memory/utils.h>
 #include <rex/ui/flags.h>
+#include <rex/ui/color_grade.h>
+#include "swap_color_grade_shader.h"
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -1501,6 +1503,20 @@ bool VulkanCommandProcessor::SetupContext() {
     return false;
   }
 
+  // Photo grade is optional. Both formats already have storage descriptors
+  // for gamma/FXAA; require the corresponding extended-format feature.
+  if (vulkan_device->properties().shaderStorageImageExtendedFormats) {
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,112};
+    VkPipelineLayoutCreateInfo layout{};
+    layout.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout.setLayoutCount=1;
+    layout.pSetLayouts=&swap_descriptor_set_layout_storage_image_;
+    layout.pushConstantRangeCount=1;
+    layout.pPushConstantRanges=&range;
+    if (dfn.vkCreatePipelineLayout(device,&layout,nullptr,&swap_grade_layout_)!=VK_SUCCESS)
+      swap_grade_layout_=VK_NULL_HANDLE;
+  }
+
   // FXAA compute pipeline layout.
   std::array<VkDescriptorSetLayout, kSwapFxaaDescriptorSetCount> swap_fxaa_descriptor_set_layouts{};
   swap_fxaa_descriptor_set_layouts[kSwapFxaaDescriptorSetSource] =
@@ -1851,6 +1867,20 @@ bool VulkanCommandProcessor::SetupContext() {
                                     "swap gamma PWL FXAA-luma compute red/blue fallback");
   }
 
+  if (swap_grade_layout_ != VK_NULL_HANDLE) {
+    auto build_grade=[&](bool fxaa,VkPipeline& out) {
+      std::vector<uint32_t> spirv;
+      std::string error;
+      if (CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT,SwapColorGradeSource(fxaa),spirv,error)) {
+        out=ui::vulkan::util::CreateComputePipeline(vulkan_device,swap_grade_layout_,
+            spirv.data(),spirv.size()*sizeof(uint32_t));
+      }
+      if (out==VK_NULL_HANDLE) REXGPU_WARN("Vulkan photo grade unavailable (FXAA {}): {}",fxaa,error);
+    };
+    build_grade(false,swap_grade_pipeline_);
+    build_grade(true,swap_grade_fxaa_pipeline_);
+  }
+
   // FXAA compute pipelines, compiled to SPIR-V at runtime.
   std::vector<uint32_t> swap_fxaa_spirv;
   std::string swap_fxaa_compile_error;
@@ -1973,6 +2003,9 @@ void VulkanCommandProcessor::ShutdownContext() {
   }
   DestroySwapFxaaSourceImage();
 
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline,device,swap_grade_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline,device,swap_grade_fxaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout,device,swap_grade_layout_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
                                          swap_fxaa_extreme_pipeline_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, swap_fxaa_pipeline_);
@@ -2701,6 +2734,39 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           uint32_t group_count_x = (guest_output_width + 15) / 16;
           uint32_t group_count_y = (guest_output_height + 7) / 8;
           deferred_command_buffer_.CmdVkDispatch(group_count_x, group_count_y, 1);
+
+          rex::ui::SwapColorGrade grade;
+          const VkPipeline grade_pipeline=use_fxaa?swap_grade_fxaa_pipeline_:swap_grade_pipeline_;
+          if (grade_pipeline!=VK_NULL_HANDLE && rex_get_swap_color_grade(&grade)) {
+            // Reuse the gamma destination descriptor without rewriting it.
+            // One invocation reads/writes exactly its own pixel.
+            struct Constants {
+              uint32_t size[2];
+              float contrast,gamma;
+              float rows[3][4],shadows[4],highlights[4],fade[4];
+            } constants{};
+            static_assert(sizeof(Constants)==112);
+            constants.size[0]=guest_output_width; constants.size[1]=guest_output_height;
+            constants.contrast=grade.contrast; constants.gamma=grade.gamma;
+            std::memcpy(constants.rows[0],grade.row_r,sizeof(grade.row_r));
+            std::memcpy(constants.rows[1],grade.row_g,sizeof(grade.row_g));
+            std::memcpy(constants.rows[2],grade.row_b,sizeof(grade.row_b));
+            std::memcpy(constants.shadows,grade.shadows,sizeof(grade.shadows));
+            std::memcpy(constants.highlights,grade.highlights,sizeof(grade.highlights));
+            std::memcpy(constants.fade,grade.fade,sizeof(grade.fade));
+            PushImageMemoryBarrier(use_fxaa?swap_fxaa_source_image_:vulkan_context.image(),
+                guest_output_subresource_range,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
+                VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL);
+            SubmitBarriers(true);
+            deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                swap_grade_layout_,0,1,&swap_descriptor_destination_storage,0,nullptr);
+            deferred_command_buffer_.CmdVkPushConstants(swap_grade_layout_,
+                VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(constants),&constants);
+            BindExternalComputePipeline(grade_pipeline);
+            deferred_command_buffer_.CmdVkDispatch(group_count_x,group_count_y,1);
+          }
 
           if (use_fxaa) {
             // Make the FXAA source image readable and bind a separate
