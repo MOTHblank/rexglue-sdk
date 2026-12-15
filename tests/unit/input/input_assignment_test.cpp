@@ -49,10 +49,11 @@ class FakeDriver final : public InputDriver {
 
   X_STATUS Setup() override { return X_STATUS_SUCCESS; }
 
-  void Add(uint64_t id, bool synthetic = false) {
+  void Add(uint64_t id, bool synthetic = false, const char* name = "") {
     DeviceInfo info;
     info.id = static_cast<DeviceId>(id);
     info.synthetic = synthetic;
+    info.name = name;
     devices_.push_back(info);
     states_[static_cast<DeviceId>(id)] = {};
   }
@@ -64,6 +65,11 @@ class FakeDriver final : public InputDriver {
 
   void SetButtons(uint64_t id, uint16_t buttons) {
     states_[static_cast<DeviceId>(id)].gamepad.buttons = buttons;
+  }
+
+  void SetSticks(uint64_t id, int16_t lx, int16_t ly, int16_t rx, int16_t ry) {
+    auto& pad = states_[static_cast<DeviceId>(id)].gamepad;
+    pad.thumb_lx = lx; pad.thumb_ly = ly; pad.thumb_rx = rx; pad.thumb_ry = ry;
   }
 
   void QueueKeystroke(uint64_t id, uint16_t vk) {
@@ -235,4 +241,42 @@ TEST_CASE("A synthetic device does not push the first pad off guest user 0", "[i
   REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
   REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == X_INPUT_GAMEPAD_B);
   REQUIRE(system->GetState(1, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
+}
+
+TEST_CASE("Scoped user-zero MnK sample preserves merged state and other axes", "[input]") {
+  InputSystem system(nullptr);
+  auto driver = std::make_unique<FakeDriver>();
+  auto* pad = driver.get();
+  pad->Add(1);
+  pad->Add(2, true, "Keyboard and Mouse");
+  pad->SetButtons(2, rex::input::X_INPUT_GAMEPAD_Y);
+  pad->SetSticks(1, 2000, -3000, 1000, -2000);
+  pad->SetSticks(2, 32767, 0, -32767, 0);
+  system.AddDriver(std::move(driver));
+  system.SetDeviceAssignment(std::make_unique<SharedAssignment>());
+  X_INPUT_STATE state{};
+  rex::input::MnkPollSample sample{};
+  auto* old = rex::input::rex_set_mnk_poll_sample(&sample);
+  const auto result = system.GetState(0, &state);
+  rex::input::rex_set_mnk_poll_sample(old);
+  REQUIRE(result == X_ERROR_SUCCESS);
+  REQUIRE(sample.valid == 1);
+  REQUIRE(sample.keyboard_present == 1);
+  REQUIRE(sample.keyboard_buttons == rex::input::X_INPUT_GAMEPAD_Y);
+  REQUIRE(sample.other_active == 0);
+  REQUIRE(sample.other_lx == 2000);
+  REQUIRE(sample.other_ly == -3000);
+  REQUIRE(sample.other_rx == 1000);
+  REQUIRE(sample.other_ry == -2000);
+  REQUIRE(static_cast<int16_t>(state.gamepad.thumb_lx) == 32767);
+  REQUIRE(static_cast<int16_t>(state.gamepad.thumb_rx) == -32767);
+  pad->SetButtons(1, X_INPUT_GAMEPAD_A);
+  old = rex::input::rex_set_mnk_poll_sample(&sample);
+  const auto second = system.GetState(0, &state);
+  rex::input::rex_set_mnk_poll_sample(old);
+  REQUIRE(second == X_ERROR_SUCCESS);
+  REQUIRE(sample.other_active == 1);
+  sample.valid = 99;
+  system.GetState(0, &state);
+  REQUIRE(sample.valid == 99);
 }

@@ -41,8 +41,15 @@ namespace {
 // a real pad off guest user 0. SlotAssignment routes them by their synthetic
 // flag and never reads this value.
 constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
+thread_local MnkPollSample* mnk_poll_sample = nullptr;
 
 }  // namespace
+
+extern "C" MnkPollSample* rex_set_mnk_poll_sample(MnkPollSample* sample) {
+  auto* previous = mnk_poll_sample;
+  mnk_poll_sample = sample;
+  return previous;
+}
 
 InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
 
@@ -231,6 +238,10 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
   std::lock_guard<std::recursive_mutex> lock(mutex_);
+  auto* sample = user_index == 0 ? mnk_poll_sample : nullptr;
+  if (sample) *sample = {};
+  X_INPUT_STATE other = {};
+  bool any_other = false;
   if (!assignment_) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
@@ -249,6 +260,18 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
     X_INPUT_STATE state = {};
     if (driver->GetDeviceState(id, &state) != X_ERROR_SUCCESS) {
       continue;
+    }
+    if (sample) {
+      const auto* info = DeviceInfoFor(id);
+      // This is the SDK's own MnK identity, also used by prompt tracking.
+      if (info && info->synthetic && info->name == "Keyboard and Mouse") {
+        sample->keyboard_present = 1;
+        sample->keyboard_buttons |= static_cast<uint16_t>(state.gamepad.buttons);
+      } else {
+        sample->other_active |= !IsNeutral(state.gamepad);
+        if (!any_other) { other = state; any_other = true; }
+        else MergeInto(other, state);
+      }
     }
     active_devices_.Observe(user_index, id, state.gamepad);
     // Track rising buttons and meaningful stick motion per actual device.
@@ -293,6 +316,13 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
 
   if (!any) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (sample) {
+    sample->valid = 1;
+    sample->other_lx = other.gamepad.thumb_lx;
+    sample->other_ly = other.gamepad.thumb_ly;
+    sample->other_rx = other.gamepad.thumb_rx;
+    sample->other_ry = other.gamepad.thumb_ry;
   }
   if (out_state) {
     *out_state = merged;
