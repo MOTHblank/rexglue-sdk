@@ -1541,6 +1541,18 @@ void SpirvShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruc
 }
 
 void SpirvShaderTranslator::ProcessJumpInstruction(const ParsedJumpInstruction& instr) {
+  if (is_pixel_shader() && IsPredicatedJumpRedundant(instr)) {
+    // The jump skips a range that is predicated the opposite way and that
+    // nothing else jumps into, so every pixel the jump would be taken for
+    // already skips the range - the branch adds nothing but a quad split.
+    // Splitting the quad made the explicit-gradient texture fetches in the
+    // range (Fable II's window glass mist lookups) return garbage for some
+    // pixels of every quad: the green dot grid that bloom turned into a glow
+    // on glass and other shiny surfaces. Translate the range as ordinary
+    // predicated execs instead.
+    return;
+  }
+
   // Treat like exec, merge with execs if possible, since it's an if too.
   ParsedExecInstruction::Type type;
   if (instr.type == ParsedJumpInstruction::Type::kConditional) {

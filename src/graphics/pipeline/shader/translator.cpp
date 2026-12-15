@@ -749,6 +749,74 @@ void ShaderTranslator::TranslateControlFlowInstruction(const ControlFlowInstruct
   // TODO(benvanik): return if (DoesControlFlowOpcodeEndShader(cf.opcode()))?
 }
 
+bool ShaderTranslator::IsPredicatedJumpRedundant(const ParsedJumpInstruction& instr) const {
+  if (instr.type != ParsedJumpInstruction::Type::kPredicated) {
+    return false;
+  }
+  const uint32_t jump_cf = instr.dword_index;
+  const uint32_t target_cf = instr.target_address;
+  if (target_cf <= jump_cf || target_cf - jump_cf <= 1) {
+    // Forward only, and the skipped range must not be empty.
+    return false;
+  }
+  const Shader& shader = current_shader();
+  // Use the actual storage bound as well as the analyzed control flow bound.
+  // A target at or past the end is not a valid labeled instruction.
+  const size_t instruction_slots = shader.ucode_data().size() / 3;
+  if (target_cf / 2 >= shader.cf_pair_index_bound() ||
+      target_cf / 2 >= instruction_slots) {
+    return false;
+  }
+  const std::set<uint32_t>& labels = shader.label_addresses();
+  const uint32_t* ucode = shader.ucode_data().data();
+  for (uint32_t cf_index = jump_cf + 1; cf_index < target_cf; ++cf_index) {
+    if (labels.count(cf_index)) {
+      // Something jumps, calls or loops into the range.
+      return false;
+    }
+    ucode::ControlFlowInstruction cf_ab[2];
+    ucode::UnpackControlFlowInstructions(ucode + size_t(cf_index >> 1) * 3, cf_ab);
+    const ucode::ControlFlowInstruction& cf = cf_ab[cf_index & 1];
+    if (cf.opcode() == ucode::ControlFlowOpcode::kNop) {
+      continue;
+    }
+    if (cf.opcode() != ucode::ControlFlowOpcode::kCondExecPred) {
+      return false;
+    }
+    ParsedExecInstruction exec;
+    ParseControlFlowCondExecPred(cf.cond_exec_pred, cf_index, exec);
+    if (exec.type != ParsedExecInstruction::Type::kPredicated || exec.is_end ||
+        exec.condition == instr.condition) {
+      // Must be a non-ending exec predicated on the opposite condition, so the
+      // range is already skipped by predication for the pixels the jump would
+      // be taken for.
+      return false;
+    }
+    // No ALU instruction in the exec may write the predicate - a later exec in
+    // the range would then depend on a predicate value this jump changed.
+    if (exec.instruction_address > instruction_slots ||
+        exec.instruction_count > instruction_slots - exec.instruction_address) {
+      return false;
+    }
+    uint32_t sequence = exec.sequence;
+    for (uint32_t instr_index = exec.instruction_address;
+         instr_index < exec.instruction_address + exec.instruction_count;
+         ++instr_index, sequence >>= 2) {
+      if (sequence & 0b01) {
+        continue;  // Fetch, not ALU.
+      }
+      const auto& alu =
+          *reinterpret_cast<const ucode::AluInstruction*>(ucode + size_t(instr_index) * 3);
+      if ((ucode::GetAluVectorOpcodeInfo(alu.vector_opcode()).changed_state |
+           ucode::GetAluScalarOpcodeInfo(alu.scalar_opcode()).changed_state) &
+          ucode::kAluOpChangedStatePredicate) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 void ParseControlFlowExec(const ControlFlowExecInstruction& cf, uint32_t cf_index,
                           ParsedExecInstruction& instr) {
   instr.dword_index = cf_index;
