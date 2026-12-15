@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdint>
 
 #include <rex/assert.h>
@@ -155,6 +156,8 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
   }
 
   float max_y = -FLT_MAX;
+  bool reliable_extent = true;
+  bool has_position = false;
 
   shader_interpreter_.SetShader(vertex_shader);
 
@@ -193,15 +196,20 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
         (position_y_export_sink.vertex_kill().value() & ~(UINT32_C(1) << 31))) {
       continue;
     }
+    // Missing or non-finite exports do not prove that the draw has a
+    // smaller extent. Preserve the full scissor-based range in that case.
     if (!position_y_export_sink.position_y().has_value()) {
-      continue;
+      reliable_extent = false;
+      break;
     }
     float vertex_y = position_y_export_sink.position_y().value();
     if (!pa_cl_vte_cntl.vtx_xy_fmt) {
-      if (!position_y_export_sink.position_w().has_value()) {
-        continue;
+      const auto w = position_y_export_sink.position_w();
+      if (!w || !std::isfinite(*w) || *w <= 0.0f) {
+        reliable_extent = false;
+        break;
       }
-      vertex_y /= position_y_export_sink.position_w().value();
+      vertex_y /= *w;
     }
 
     vertex_y = vertex_y * viewport_y_scale + viewport_y_offset;
@@ -224,11 +232,17 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
       vertex_y += point_radius_y;
     }
 
-    // std::max is `a < b ? b : a`, thus in case of NaN, the first argument is
-    // always returned - max_y, which is initialized to a normalized value.
+    if (!std::isfinite(vertex_y)) {
+      reliable_extent = false;
+      break;
+    }
+    has_position = true;
     max_y = std::max(max_y, vertex_y);
   }
   shader_interpreter_.SetExportSink(nullptr);
+  if (!reliable_extent || !has_position) {
+    return xenos::kTexture2DCubeMaxWidthHeight;
+  }
 
   int32_t max_y_24p8 = ui::FloatToD3D11Fixed16p8(max_y);
   // 16p8 range is -32768 to 32767+255/256, but it's stored as uint32_t here,
