@@ -29,6 +29,8 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/graphics/util/draw.h>
+#include "../fable2_skinning.h"
+#include "../fable2_terrain_tess.h"
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
@@ -4192,12 +4194,29 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 
   if (IsReadbackMemexportEnabled(REXCVAR_GET(vulkan_readback_memexport)) &&
       !memexport_ranges_.empty()) {
+    // The GPU draw has already been recorded and its cache invalidation
+    // retained. Only replace CPU readback for known vertex-only exports.
+    const auto hash = vertex_shader->ucode_data_hash();
+    const bool terrain = hash == kFable2TerrainTessShader && REXCVAR_GET(terrain_tess_cpu);
+    const bool skinning = hash == kFable2SkinningShader && REXCVAR_GET(skinning_cpu);
+    if ((terrain || skinning) && memexport_used_vertex && !memexport_used_pixel &&
+        memexport_ranges_.size() == 1 && regs.Get<reg::SQ_VS_CONST>().base <= 256 &&
+        memexport_ranges_[0].base_address_dwords ==
+            regs.GetMemExportStream(regs.Get<reg::SQ_VS_CONST>().base + 8).base_address) {
+      uint32_t written_start = 0, written_length = 0;
+      if ((terrain && ComputeFable2TerrainTess(regs, *memory_, *vertex_shader,
+                                             written_start, written_length)) ||
+          (skinning && ComputeFable2Skinning(regs, *memory_, *vertex_shader, nullptr,
+                                            written_start, written_length))) {
+        return true;
+      }
+    }
     uint32_t memexport_total_size = 0;
     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
       memexport_total_size += memexport_range.size_bytes;
     }
     if (memexport_total_size) {
-      if (REXCVAR_GET(readback_memexport_fast)) {
+      if (!terrain && !skinning && REXCVAR_GET(readback_memexport_fast)) {
         IssueDraw_MemexportReadbackFastPath(memexport_total_size);
       } else {
         IssueDraw_MemexportReadbackFullPath(memexport_total_size);
