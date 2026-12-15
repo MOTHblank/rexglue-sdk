@@ -30,6 +30,9 @@ void SetMouseMotionCallback(MouseMotionCallback callback);
 // When false, raw mouse motion goes through the native virtual right stick.
 // The guest can switch this on camera changes without toggling the user cvar.
 void SetDirectMouseEligible(bool eligible);
+// Host camera mode temporarily owns relative motion regardless of the normal
+// native/direct cvar. Call false on exit and before destroying the title.
+extern "C" void rex_set_host_camera_mouse(bool enabled);
 
 class MnkInputDriver final : public InputDriver,
                              public rex::ui::WindowInputListener,

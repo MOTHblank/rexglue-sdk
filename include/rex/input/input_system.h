@@ -79,6 +79,12 @@ class InputSystem : public system::IInputSystem {
   mutable std::recursive_mutex mutex_;
 };
 
+// Poll the same merged host devices as XamInputGetState without entering
+// guest code. The caller must keep the InputSystem alive for the call.
+// The output is cleared on failure. Stable C ABI for title DLL imports.
+extern "C" bool rex_poll_host_pad(InputSystem* system, uint32_t user_index,
+                                   X_INPUT_STATE* out_state);
+
 /// Create a default InputSystem with SDL + NOP drivers.
 /// In tool mode, only the NOP driver is added.
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode);
