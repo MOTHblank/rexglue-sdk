@@ -300,6 +300,17 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   return X_ERROR_SUCCESS;
 }
 
+extern "C" bool rex_poll_host_pad(InputSystem* system, uint32_t user_index,
+                                   X_INPUT_STATE* out_state) {
+  if (!out_state) return false;
+  *out_state = {};
+  if (!system || user_index >= 4) return false;
+  X_INPUT_STATE state{};
+  if (system->GetState(user_index, &state) != X_ERROR_SUCCESS) return false;
+  *out_state = state;
+  return true;
+}
+
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
   SCOPE_profile_cpu_f("hid");
   std::lock_guard<std::recursive_mutex> lock(mutex_);

@@ -162,6 +162,7 @@ std::atomic<bool> mouse_look_active{true};
 std::atomic<MouseMotionCallback> mouse_motion_callback{nullptr};
 // Start in native mode until the guest identifies a compatible follow camera.
 std::atomic<bool> direct_mouse_eligible{false};
+std::atomic<bool> host_camera_mouse{false};
 
 // Prompt ownership should react to intentional mouse use, not a one-off
 // fractional/raw-motion sample. This accumulator is touched only by the UI
@@ -170,8 +171,9 @@ float prompt_mouse_accum_x = 0.0f;
 float prompt_mouse_accum_y = 0.0f;
 
 bool UseDirectMouse() {
-  return REXCVAR_GET(mnk_direct_mouse) &&
-         direct_mouse_eligible.load(std::memory_order_acquire);
+  return host_camera_mouse.load(std::memory_order_acquire) ||
+         (REXCVAR_GET(mnk_direct_mouse) &&
+          direct_mouse_eligible.load(std::memory_order_acquire));
 }
 
 }  // namespace
@@ -183,9 +185,17 @@ void SetMouseMotionCallback(MouseMotionCallback callback) {
 void SetDirectMouseEligible(bool eligible) {
   const bool previous = direct_mouse_eligible.exchange(
       eligible, std::memory_order_acq_rel);
-  if (previous != eligible) {
+  if (previous != eligible && !host_camera_mouse.load(std::memory_order_acquire)) {
     // Invalidate raw displacement at the handoff: it belongs to the old
     // camera mode and must not appear as a later orbit jump.
+    if (auto callback = mouse_motion_callback.load(std::memory_order_acquire))
+      callback(0.0f, 0.0f, true);
+  }
+}
+
+extern "C" void rex_set_host_camera_mouse(bool enabled) {
+  const bool previous = host_camera_mouse.exchange(enabled, std::memory_order_acq_rel);
+  if (previous != enabled) {
     if (auto callback = mouse_motion_callback.load(std::memory_order_acquire))
       callback(0.0f, 0.0f, true);
   }
