@@ -85,6 +85,22 @@ class InputSystem : public system::IInputSystem {
 extern "C" bool rex_poll_host_pad(InputSystem* system, uint32_t user_index,
                                    X_INPUT_STATE* out_state);
 
+// Optional same-poll provenance for a title's user-0 XInput wrapper.
+// Plain fixed-width fields form a stable DLL ABI (no guest-endian wrappers).
+struct MnkPollSample {
+  uint32_t valid = 0;
+  uint32_t keyboard_present = 0;
+  uint32_t keyboard_buttons = 0;
+  uint32_t other_active = 0;
+  int32_t other_lx = 0, other_ly = 0, other_rx = 0, other_ry = 0;
+};
+static_assert(sizeof(MnkPollSample) == 32);
+// Install a caller-owned destination on this calling thread only, returning
+// the previous destination. Restore it immediately after the guest poll.
+// The SDK never retains the pointer beyond the scoped call, and other threads
+// (including host camera polls) do not participate.
+extern "C" MnkPollSample* rex_set_mnk_poll_sample(MnkPollSample* sample);
+
 /// Create a default InputSystem with SDL + NOP drivers.
 /// In tool mode, only the NOP driver is added.
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode);
