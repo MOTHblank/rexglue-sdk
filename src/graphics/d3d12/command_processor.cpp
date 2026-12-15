@@ -38,6 +38,10 @@
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(gpu_sync_at_frame_start, false, "GPU/D3D12",
+                    "Wait for previously submitted GPU work before opening a guest frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_memexport, false, "GPU/D3D12",
                     "Read data written by memory export in shaders on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -3334,8 +3338,18 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // Check the fence - needed for all kinds of submissions (to reclaim transient
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame.
-  CheckSubmissionFence(is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames]
-                                        : 0);
+  uint64_t await_submission =
+      is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames] : 0;
+  const bool sync_frame_start = is_opening_frame && REXCVAR_GET(gpu_sync_at_frame_start);
+  if (sync_frame_start && submission_current_ > 1) {
+    // Only wait for work already submitted, never the open command list.
+    await_submission = std::max(await_submission, submission_current_ - 1);
+  }
+  CheckSubmissionFence(await_submission);
+  if (sync_frame_start && submission_completed_ < await_submission) {
+    REXGPU_ERROR("Failed to synchronize GPU at guest frame start");
+    return false;
+  }
   // TODO(Triang3l): If failed to await (completed submission < awaited frame
   // submission), do something like dropping the draw command that wanted to
   // open the frame.
