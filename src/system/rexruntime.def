@@ -521,6 +521,7 @@ rex_set_mnk_poll_sample
 rex_set_host_camera_mouse
 ?SetMouseMotionCallback@mnk@input@rex@@YAXP6AXMM_N@Z@Z
 ?SetDirectMouseEligible@mnk@input@rex@@YAX_N@Z
+?IsMouseLookActive@mnk@input@rex@@YA_NXZ
 rex_set_host_camera_menu
 ??0ImGuiDialog@ui@rex@@IEAA@PEAVImGuiDrawer@12@@Z
 ??1ImGuiDialog@ui@rex@@UEAA@XZ
