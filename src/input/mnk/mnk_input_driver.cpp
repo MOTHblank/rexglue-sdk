@@ -163,6 +163,7 @@ std::atomic<MouseMotionCallback> mouse_motion_callback{nullptr};
 // Start in native mode until the guest identifies a compatible follow camera.
 std::atomic<bool> direct_mouse_eligible{false};
 std::atomic<bool> host_camera_mouse{false};
+std::atomic<bool> host_camera_menu{false};
 
 // Prompt ownership should react to intentional mouse use, not a one-off
 // fractional/raw-motion sample. This accumulator is touched only by the UI
@@ -196,6 +197,14 @@ void SetDirectMouseEligible(bool eligible) {
 extern "C" void rex_set_host_camera_mouse(bool enabled) {
   const bool previous = host_camera_mouse.exchange(enabled, std::memory_order_acq_rel);
   if (previous != enabled) {
+    if (auto callback = mouse_motion_callback.load(std::memory_order_acquire))
+      callback(0.0f, 0.0f, true);
+  }
+}
+
+extern "C" void rex_set_host_camera_menu(bool visible) {
+  const bool previous = host_camera_menu.exchange(visible, std::memory_order_acq_rel);
+  if (previous != visible) {
     if (auto callback = mouse_motion_callback.load(std::memory_order_acquire))
       callback(0.0f, 0.0f, true);
   }
@@ -324,7 +333,8 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   // Mouse look is opt in. Without this gate, keyboard input alone would hide
   // and lock the cursor, breaking the ImGui overlays.
   QueueMouseCaptureUpdate(IsEnabled() && REXCVAR_GET(mnk_mouse) && IsMouseLookActive() &&
-                          has_focus_ && is_active());
+                          has_focus_ && is_active() &&
+                          !host_camera_menu.load(std::memory_order_acquire));
 
   if (!is_active() || !has_focus_) {
     // No delayed motion may survive entering a menu or losing focus.
@@ -413,7 +423,8 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
     ry -= INT16_MAX;
 
-  if (REXCVAR_GET(mnk_mouse) && IsMouseLookActive() && !UseDirectMouse()) {
+  if (REXCVAR_GET(mnk_mouse) && IsMouseLookActive() && !UseDirectMouse() &&
+      !host_camera_menu.load(std::memory_order_acquire)) {
     constexpr double kBaseScale = 256.0;
     // An Xbox stick tops out at +/-32767. Previously any mouse movement
     // past that limit was discarded on every poll, so high-DPI flicks barely
@@ -704,7 +715,7 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
       delta_x = float(x - prev_mouse_x_);
       delta_y = float(y - prev_mouse_y_);
     }
-    if (direct_for_event) {
+    if (direct_for_event || host_camera_menu.load(std::memory_order_acquire)) {
       mouse_dx_ = mouse_dy_ = 0.0f;
     } else {
       mouse_dx_ += delta_x;
@@ -712,7 +723,8 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
     }
   }
   if (mouse_captured_ && IsMouseLookActive() &&
-      REXCVAR_GET(mnk_mouse) && direct_for_event) {
+      REXCVAR_GET(mnk_mouse) && direct_for_event &&
+      !host_camera_menu.load(std::memory_order_acquire)) {
     if (auto callback = mouse_motion_callback.load(std::memory_order_acquire))
       callback(delta_x, delta_y, false);
   }
