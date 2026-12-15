@@ -1903,8 +1903,9 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
 
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
-  auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  // Serialize the allocation and invalidation with GPU watch registration.
+  auto global_lock = global_critical_region_.Acquire();
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   uint32_t parent_heap_start = GetPhysicalAddress(heap_base_);
@@ -1925,6 +1926,10 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
     return false;
   }
   *out_address = address;
+  heap_lock.unlock();
+  if (allocation_type & memory::kMemoryAllocationCommit) {
+    InvalidateGpuCopies(address, size);
+  }
   return true;
 }
 
@@ -1936,8 +1941,9 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
 
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
-  auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  // Serialize the allocation and invalidation with GPU watch registration.
+  auto global_lock = global_critical_region_.Acquire();
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   // NOTE: this can potentially overwrite heap contents if there are already
@@ -1958,6 +1964,10 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
     return false;
   }
 
+  heap_lock.unlock();
+  if (allocation_type & memory::kMemoryAllocationCommit) {
+    InvalidateGpuCopies(address, size);
+  }
   return true;
 }
 
@@ -1972,8 +1982,9 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
 
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
-  auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  // Serialize the allocation and invalidation with GPU watch registration.
+  auto global_lock = global_critical_region_.Acquire();
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   low_address = std::max(heap_base_, low_address);
@@ -1996,6 +2007,10 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
     return false;
   }
   *out_address = address;
+  heap_lock.unlock();
+  if (allocation_type & memory::kMemoryAllocationCommit) {
+    InvalidateGpuCopies(address, size);
+  }
   return true;
 }
 
@@ -2046,12 +2061,27 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
 
 bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
                            uint32_t* old_protect) {
+  // Protect changes whole guest pages, even for an unaligned byte range.
+  if (!size || address < heap_base_ || address - heap_base_ >= heap_size_ ||
+      size > heap_size_ - (address - heap_base_)) {
+    return false;
+  }
   auto global_lock = global_critical_region_.Acquire();
 
-  // Only invalidate if making writable again, for simplicity - not when simply
-  // marking some range as immutable, for instance.
-  if (protect & memory::kMemoryProtectWrite) {
-    TriggerCallbacks(std::move(global_lock), address, size, true, true, false);
+  const uint32_t first = (address - heap_base_) / page_size_ * page_size_;
+  const uint32_t last = (address - heap_base_ + size - 1) / page_size_ * page_size_;
+  const uint32_t aligned_address = heap_base_ + first;
+  const uint32_t aligned_size = last - first + page_size_;
+  const bool writable = (protect & (memory::kMemoryProtectWrite |
+                                   memory::kMemoryProtectWriteCombine)) != 0;
+  if (writable) {
+    // Preserve existing watch cleanup, but also invalidate pages that were
+    // never watched because the guest had them read-only or unallocated.
+    // Retain the outer lock until both heap mappings have changed.
+    if (!TriggerCallbacks(global_critical_region_.Acquire(), aligned_address,
+                          aligned_size, true, true, false)) {
+      InvalidateGpuCopies(aligned_address, aligned_size);
+    }
   }
 
   if (!parent_heap_->Protect(GetPhysicalAddress(address), size, protect, old_protect)) {
@@ -2060,6 +2090,20 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
   }
 
   return BaseHeap::Protect(address, size, protect);
+}
+
+// The GPU may have cached a page while it was free or read-only, in which
+// case EnableAccessCallbacks did not install a write watch. Notify listeners
+// even if there are no watch bits in this physical alias.
+void PhysicalHeap::InvalidateGpuCopies(uint32_t address, uint32_t size) {
+  if (!size || address < heap_base_ || address - heap_base_ >= heap_size_) {
+    return;
+  }
+  const uint32_t physical_address = GetPhysicalAddress(address);
+  size = std::min(size, heap_size_ - (address - heap_base_));
+  for (auto* callback : memory_->physical_memory_invalidation_callbacks_) {
+    callback->first(callback->second, physical_address, size, true);
+  }
 }
 
 void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t length,

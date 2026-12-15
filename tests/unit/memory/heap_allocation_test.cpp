@@ -752,3 +752,67 @@ TEST_CASE("LookupHeapByType selects correct heap", "[memory][heap]") {
     // Should be vC0000000 heap
   }
 }
+
+namespace {
+struct PhysicalInvalidationLog {
+  explicit PhysicalInvalidationLog(rex::memory::Memory& memory) : memory(memory) {
+    handle = memory.RegisterPhysicalMemoryInvalidationCallback(
+        [](void* context, uint32_t address, uint32_t length, bool exact)
+            -> std::pair<uint32_t, uint32_t> {
+          auto& log = *static_cast<PhysicalInvalidationLog*>(context);
+          ++log.calls;
+          log.address = address;
+          log.length = length;
+          log.exact = exact;
+          return {address, length};
+        }, this);
+  }
+  ~PhysicalInvalidationLog() { memory.UnregisterPhysicalMemoryInvalidationCallback(handle); }
+  rex::memory::Memory& memory;
+  void* handle = nullptr;
+  uint32_t calls = 0, address = 0, length = 0;
+  bool exact = false;
+};
+}  // namespace
+
+TEST_CASE("Committed physical allocations invalidate unwatched GPU copies",
+          "[memory][physical][invalidation]") {
+  auto& memory = rex::testing::GetTestMemory();
+  auto* heap = memory.LookupHeap(0xA0000000);
+  REQUIRE(heap != nullptr);
+  const uint32_t page = heap->page_size();
+  constexpr auto reserve = rex::memory::kMemoryAllocationReserve;
+  constexpr auto commit = rex::memory::kMemoryAllocationCommit;
+  constexpr auto read = rex::memory::kMemoryProtectRead;
+  PhysicalInvalidationLog log(memory);
+  uint32_t addr = 0;
+  REQUIRE(heap->Alloc(page, page, reserve, read, false, &addr));
+  CHECK(log.calls == 0);
+  REQUIRE(heap->AllocFixed(addr, page, page, commit, read));
+  CHECK(log.calls == 1);
+  CHECK(log.address == memory.GetPhysicalAddress(addr));
+  CHECK(log.length == page);
+  CHECK(log.exact);
+
+  log.calls = 0;
+  // Even a one-byte Protect changes the entire 64 KiB guest page.
+  REQUIRE(heap->Protect(addr + 1, 1, read | rex::memory::kMemoryProtectWrite, nullptr));
+  CHECK(log.calls == 1);
+  CHECK(log.address == memory.GetPhysicalAddress(addr));
+  CHECK(log.length == page);
+  REQUIRE(heap->Release(addr, nullptr));
+
+  log.calls = 0;
+  REQUIRE(heap->Alloc(page, page, reserve | commit, read, false, &addr));
+  CHECK(log.calls == 1);
+  CHECK(log.address == memory.GetPhysicalAddress(addr));
+  REQUIRE(heap->Release(addr, nullptr));
+
+  log.calls = 0;
+  REQUIRE(heap->AllocRange(addr, addr + page - 1, page, page, reserve | commit,
+                           read, false, &addr));
+  CHECK(log.calls == 1);
+  CHECK(log.address == memory.GetPhysicalAddress(addr));
+  CHECK(log.length == page);
+  REQUIRE(heap->Release(addr, nullptr));
+}
