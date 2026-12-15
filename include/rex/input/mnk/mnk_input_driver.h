@@ -33,6 +33,9 @@ void SetDirectMouseEligible(bool eligible);
 // Host camera mode temporarily owns relative motion regardless of the normal
 // native/direct cvar. Call false on exit and before destroying the title.
 extern "C" void rex_set_host_camera_mouse(bool enabled);
+// Release pointer capture while the host camera menu is open without
+// disabling keyboard/controller polling or modifying gameplay cvars.
+extern "C" void rex_set_host_camera_menu(bool visible);
 
 class MnkInputDriver final : public InputDriver,
                              public rex::ui::WindowInputListener,

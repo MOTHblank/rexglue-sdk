@@ -520,3 +520,4 @@ rex_poll_host_pad
 rex_set_host_camera_mouse
 ?SetMouseMotionCallback@mnk@input@rex@@YAXP6AXMM_N@Z@Z
 ?SetDirectMouseEligible@mnk@input@rex@@YAX_N@Z
+rex_set_host_camera_menu
